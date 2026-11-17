@@ -7,6 +7,7 @@ export type QuotedItem = ItemInput & {
   title: string;
   slug: string;
   unitPriceMinor: number;
+  imageUrl?: string | null;
 };
 export type QuotePayload = {
   userId: number;

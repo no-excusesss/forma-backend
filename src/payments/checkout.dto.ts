@@ -4,6 +4,7 @@ import {
   ArrayMinSize,
   IsArray,
   IsInt,
+  IsIn,
   IsString,
   IsUUID,
   Length,
@@ -12,7 +13,19 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
-import { Trim } from '../common/validation.js';
+import { Optional, PaginationDto, Trim } from '../common/validation.js';
+
+export class OrderQueryDto extends PaginationDto {
+  @Optional()
+  @IsIn([
+    'PENDING_SHIPPING',
+    'SHIPPED',
+    'DELIVERED',
+    'PENDING_PAYMENT',
+    'ACTION_REQUIRED',
+  ])
+  status?: string;
+}
 
 export class CheckoutItemDto {
   @IsInt() @Min(1) productId: number;

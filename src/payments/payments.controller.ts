@@ -7,6 +7,7 @@ import {
   Inject,
   Param,
   Post,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
@@ -14,7 +15,7 @@ import type { Request } from 'express';
 import { CurrentUser, SessionAuthGuard } from '../auth/session-auth.guard.js';
 import type { AuthenticatedUser } from '../auth/session-auth.guard.js';
 import { ValidateDto } from '../common/validation.js';
-import { CheckoutDto, QuoteDto } from './checkout.dto.js';
+import { CheckoutDto, OrderQueryDto, QuoteDto } from './checkout.dto.js';
 import { CheckoutService } from './checkout.service.js';
 
 @Controller()
@@ -48,8 +49,18 @@ export class PaymentsController {
 
   @Get('orders')
   @UseGuards(SessionAuthGuard)
-  orders(@CurrentUser() user: AuthenticatedUser) {
-    return this.checkout.list(user.id);
+  orders(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query(new ValidateDto(OrderQueryDto)) query: OrderQueryDto,
+  ) {
+    return this.checkout.list(user.id, false, query);
+  }
+
+  @Post('orders/:id/resume')
+  @HttpCode(200)
+  @UseGuards(SessionAuthGuard)
+  resume(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.checkout.resume(user.id, id);
   }
 
   @Get('orders/:id')
@@ -60,8 +71,11 @@ export class PaymentsController {
 
   @Get('seller/orders')
   @UseGuards(SessionAuthGuard)
-  sellerOrders(@CurrentUser() user: AuthenticatedUser) {
-    return this.checkout.list(user.id, true);
+  sellerOrders(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query(new ValidateDto(OrderQueryDto)) query: OrderQueryDto,
+  ) {
+    return this.checkout.list(user.id, true, query);
   }
 
   @Post('payments/:reference/verify')

@@ -266,6 +266,13 @@ enum PaymentStatus {
   FAILED
 }
 
+enum OrderFulfilmentStatus {
+  ORDER_RECEIVED
+  PENDING_SHIPPING
+  SHIPPED
+  DELIVERED
+}
+
 model Order {
   id               String       @id @default(uuid())
   userId           Int
@@ -276,6 +283,8 @@ model Order {
   requestHash      String
   customerName     String       @db.VarChar(160)
   phoneNumber      String       @db.VarChar(30)
+  shippingAddress  Json?
+  fulfilmentStatus OrderFulfilmentStatus?
   currency         String       @default("NGN") @db.VarChar(3)
   totalMinor       Int
   status           OrderStatus  @default(PENDING_PAYMENT)
@@ -286,6 +295,7 @@ model Order {
   updatedAt        DateTime     @updatedAt
   items            OrderItem[]
   payments         PaymentAttempt[]
+  sellerNotification SellerOrderNotification?
 
   @@unique([userId, idempotencyKey])
   @@index([status, expiresAt])
@@ -303,6 +313,7 @@ model OrderItem {
   slug           String   @db.VarChar(100)
   quantity       Int
   unitPriceMinor Int
+  imageUrl       String?
 
   @@unique([orderId, productId])
 }
@@ -326,4 +337,20 @@ model PaymentEvent {
   id          String   @id
   reference   String
   processedAt DateTime @default(now())
+}
+
+model SellerOrderNotification {
+  orderId        String   @id
+  order          Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  recipient      String
+  payload        Json
+  attempts       Int      @default(0)
+  nextAttemptAt  DateTime @default(now())
+  firstAttemptAt DateTime?
+  sentAt         DateTime?
+  providerId     String?
+  lastError      String?
+  createdAt      DateTime @default(now())
+
+  @@index([sentAt, nextAttemptAt])
 }

@@ -12,8 +12,11 @@ import type { OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { transaction } from '../common/database.js';
+import { snapshot, transaction } from '../common/database.js';
+import { pageResult } from '../common/validation.js';
+import { OrderQueryDto } from './checkout.dto.js';
 import type { CheckoutDto } from './checkout.dto.js';
+import { SellerOrderEmailService } from './seller-order-email.service.js';
 import { PaystackService } from './paystack.service.js';
 import type { VerifiedPayment } from './paystack.service.js';
 import {
@@ -51,6 +54,8 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
   constructor(
     @Inject(PrismaService) private readonly db: PrismaService,
     @Inject(PaystackService) private readonly paystack: PaystackService,
+    @Inject(SellerOrderEmailService)
+    private readonly sellerEmail: SellerOrderEmailService,
   ) {}
 
   onModuleInit() {
@@ -67,9 +72,16 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
   config() {
     return {
       enabled: this.paystack.enabled,
+      sellerEmailsEnabled: Boolean(
+        process.env.RESEND_API_KEY?.trim() &&
+        process.env.ORDER_EMAIL_FROM?.trim(),
+      ),
+      emailTestInboxConfigured: Boolean(
+        process.env.ORDER_NOTIFICATION_TEST_EMAIL?.trim(),
+      ),
       mode: 'test',
       currency: 'NGN',
-      fulfilment: 'PICKUP',
+      fulfilment: 'DELIVERY',
       shippingMinor: 0,
     };
   }
@@ -91,7 +103,10 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Each product must appear only once.');
     const products = await tx.product.findMany({
       where: { id: { in: sorted.map((item) => item.productId) } },
-      include: { seller: { select: { userId: true } } },
+      include: {
+        seller: { select: { userId: true } },
+        images: { orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }], take: 1 },
+      },
     });
     const sellerId = products[0]?.sellerId;
     const items = sorted.map((item) => {
@@ -122,6 +137,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         title: product.title,
         slug: product.slug,
         unitPriceMinor: toMinor(product.discountPrice ?? product.price),
+        imageUrl: product.images[0]?.url ?? null,
       };
     });
     const totalMinor = items.reduce(
@@ -167,12 +183,13 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       seller,
       quoteToken: signQuote(result, this.quoteSecret()),
       mode: 'test',
-      fulfilment: 'PICKUP',
+      fulfilment: 'DELIVERY',
       shippingMinor: 0,
     };
   }
 
   async checkout(userId: number, dto: CheckoutDto) {
+    await this.checkoutProfile(this.db, userId);
     this.paystack.secret(); // Fail before creating an order if the key is absent or live.
     const expected = readQuote(
       dto.quoteToken,
@@ -207,6 +224,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         });
         if (duplicate) return { order: duplicate, isNew: false };
         const current = await this.buildQuote(tx, userId, expected.items);
+        const profile = await this.checkoutProfile(tx, userId);
         if (quoteFingerprint(current) !== quoteFingerprint(expected))
           throw new ConflictException(
             'Prices or product details changed. Refresh your order review before paying.',
@@ -225,6 +243,12 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
             requestHash,
             customerName: dto.customerName,
             phoneNumber: dto.phoneNumber,
+            shippingAddress: {
+              address: profile.address!,
+              city: profile.city!,
+              state: profile.state!,
+              country: profile.country!,
+            },
             currency: 'NGN',
             totalMinor: current.totalMinor,
             expiresAt: new Date(Date.now() + 30 * 60_000),
@@ -300,21 +324,26 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       totalMinor: order.totalMinor,
       customerName: order.customerName,
       phoneNumber: order.phoneNumber,
+      shippingAddress: order.shippingAddress,
+      fulfilmentStatus:
+        order.fulfilmentStatus ??
+        (order.status === 'PAID' ? 'PENDING_SHIPPING' : null),
       seller: order.seller,
       items: order.items.map(
-        ({ productId, title, slug, quantity, unitPriceMinor }) => ({
+        ({ productId, title, slug, quantity, unitPriceMinor, imageUrl }) => ({
           productId,
           title,
           slug,
           quantity,
           unitPriceMinor,
+          imageUrl,
         }),
       ),
       createdAt: order.createdAt.toISOString(),
       expiresAt: order.expiresAt.toISOString(),
       paidAt: order.paidAt?.toISOString() ?? null,
       mode: 'test',
-      fulfilment: 'PICKUP',
+      fulfilment: order.shippingAddress ? 'DELIVERY' : 'PICKUP',
       shippingMinor: 0,
       payment: payment
         ? {
@@ -329,6 +358,16 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  async resume(userId: number, id: string) {
+    await this.checkoutProfile(this.db, userId);
+    const order = await this.get(userId, id);
+    if (order.status !== 'PENDING_PAYMENT' || !order.payment?.checkoutUrl)
+      throw new ConflictException(
+        'This order cannot resume payment. Check its current status.',
+      );
+    return order;
+  }
+
   async get(userId: number, id: string) {
     await this.expireReservations();
     const order = await this.db.order.findFirst({
@@ -339,7 +378,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     return this.present(order);
   }
 
-  async list(userId: number, asSeller = false) {
+  async list(userId: number, asSeller = false, query = new OrderQueryDto()) {
     await this.expireReservations();
     let sellerId: number | undefined;
     if (asSeller) {
@@ -350,15 +389,74 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       if (!seller) throw new NotFoundException('Store not found.');
       sellerId = seller.id;
     }
-    const orders = await this.db.order.findMany({
-      where: asSeller
-        ? { sellerId, status: { in: ['PAID', 'PAID_REVIEW'] } }
-        : { userId },
-      orderBy: { createdAt: 'desc' },
-      take: 50,
-      include: orderInclude,
+    const base: Prisma.OrderWhereInput = asSeller
+      ? { sellerId, status: { in: ['PAID', 'PAID_REVIEW'] } }
+      : { userId };
+    const status: Prisma.OrderWhereInput =
+      query.status === 'ACTION_REQUIRED'
+        ? { status: { in: ['EXPIRED', 'CANCELLED', 'PAID_REVIEW'] } }
+        : query.status === 'PENDING_PAYMENT'
+          ? { status: 'PENDING_PAYMENT' }
+          : query.status === 'PENDING_SHIPPING'
+            ? {
+                status: 'PAID',
+                OR: [
+                  {
+                    fulfilmentStatus: {
+                      in: ['ORDER_RECEIVED', 'PENDING_SHIPPING'],
+                    },
+                  },
+                  { fulfilmentStatus: null },
+                ],
+              }
+            : query.status === 'SHIPPED' || query.status === 'DELIVERED'
+              ? { status: 'PAID', fulfilmentStatus: query.status }
+              : {};
+    return snapshot(this.db, async (tx) => {
+      const where: Prisma.OrderWhereInput = { AND: [base, status] };
+      const [orders, total] = await Promise.all([
+        tx.order.findMany({
+          where,
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          skip: (query.page - 1) * query.limit,
+          take: query.limit,
+          include: orderInclude,
+        }),
+        tx.order.count({ where }),
+      ]);
+      return pageResult(
+        orders.map((order) => this.present(order)),
+        total,
+        query,
+      );
     });
-    return orders.map((order) => this.present(order));
+  }
+
+  private async checkoutProfile(tx: Prisma.TransactionClient, userId: number) {
+    const profile = await tx.userProfile.findUnique({ where: { userId } });
+    const required = [
+      'firstName',
+      'lastName',
+      'phoneNumber',
+      'address',
+      'country',
+      'state',
+      'city',
+    ] as const;
+    const missingFields = required.filter((field) => !profile?.[field]?.trim());
+    if (
+      profile?.phoneNumber &&
+      !/^\+?[\d ()-]{7,30}$/.test(profile.phoneNumber)
+    )
+      missingFields.push('phoneNumber');
+    if (missingFields.length || !profile)
+      throw new BadRequestException({
+        code: 'CHECKOUT_PROFILE_INCOMPLETE',
+        message:
+          'Add your shipping address and phone number to your profile before paying.',
+        missingFields: [...new Set(missingFields)],
+      });
+    return profile;
   }
 
   async verifyForUser(userId: number, reference: string) {
@@ -520,10 +618,12 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
           where: { id: order.id },
           data: {
             status: fulfil ? 'PAID' : 'PAID_REVIEW',
+            fulfilmentStatus: fulfil ? 'PENDING_SHIPPING' : null,
             reservationHeld: false,
             paidAt: new Date(),
           },
         });
+        await this.sellerEmail.queue(tx, order.id);
       }
       if (eventId)
         await tx.paymentEvent.create({ data: { id: eventId, reference } });

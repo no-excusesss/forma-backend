@@ -110,6 +110,7 @@ describe.sequential(
 
     beforeAll(async () => {
       vi.stubEnv('PAYMENT_RECONCILIATION_ENABLED', 'false');
+      vi.stubEnv('ORDER_EMAIL_WORKER_ENABLED', 'false');
       vi.stubEnv('PAYSTACK_WEBHOOK_SECRET', signingSecret);
       vi.stubEnv('BETTER_AUTH_DASH_ENABLED', 'false');
       const module = await Test.createTestingModule({ imports: [AppModule] })
@@ -134,6 +135,19 @@ describe.sequential(
           })
           .expect(200);
         users.push(Number(response.body.user.id));
+        await db.userProfile.create({
+          data: {
+            userId: Number(response.body.user.id),
+            firstName: 'Checkout',
+            lastName: 'Buyer',
+            username: `${prefix}_${index}`.replaceAll('-', '_'),
+            phoneNumber: details.phoneNumber,
+            address: '12 Demo Street',
+            city: 'Ikeja',
+            state: 'Lagos',
+            country: 'Nigeria',
+          },
+        });
       }
       const store = await db.sellerProfile.create({
         data: {
@@ -186,6 +200,59 @@ describe.sequential(
         vi.unstubAllEnvs();
       }
     }, 60000);
+
+    it('blocks payment when shipping profile details are missing, even with valid form details', async () => {
+      const item = await product();
+      const review = await quote(item.id, other);
+      await db.userProfile.update({
+        where: { userId: users[2] },
+        data: { address: null, phoneNumber: null },
+      });
+      const before = provider.initialize.mock.calls.length;
+      const blocked = await post(other, '/checkout')
+        .send({
+          ...details,
+          idempotencyKey: randomUUID(),
+          quoteToken: review.quoteToken,
+        })
+        .expect(400);
+      expect(blocked.body.code).toBe('CHECKOUT_PROFILE_INCOMPLETE');
+      expect(blocked.body.missingFields).toEqual(
+        expect.arrayContaining(['address', 'phoneNumber']),
+      );
+      expect(provider.initialize.mock.calls.length).toBe(before);
+      expect(
+        (await db.product.findUniqueOrThrow({ where: { id: item.id } }))
+          .reservedQuantity,
+      ).toBe(0);
+      await db.userProfile.update({
+        where: { userId: users[2] },
+        data: { address: '12 Demo Street', phoneNumber: details.phoneNumber },
+      });
+    });
+
+    it('checks the saved profile again when resuming an unpaid order', async () => {
+      const item = await product();
+      const { order } = await start(item.id);
+      await db.userProfile.update({
+        where: { userId: users[0] },
+        data: { address: null },
+      });
+      await post(buyer, '/orders/' + order.id + '/resume')
+        .send({})
+        .expect(400);
+      await db.userProfile.update({
+        where: { userId: users[0] },
+        data: { address: '12 Demo Street' },
+      });
+      const resumed = await post(buyer, '/orders/' + order.id + '/resume')
+        .send({})
+        .expect(200);
+      expect(resumed.body.id).toBe(order.id);
+      await post(other, '/orders/' + order.id + '/resume')
+        .send({})
+        .expect(404);
+    });
 
     it('requires login, trusted origins, valid quantities, and server-owned totals', async () => {
       const item = await product();
@@ -270,6 +337,13 @@ describe.sequential(
       await webhook(order.payment.reference).expect(200);
       const paid = await buyer.get(`/orders/${order.id}`).expect(200);
       expect(paid.body.status).toBe('PAID');
+      expect(paid.body.fulfilmentStatus).toBe('PENDING_SHIPPING');
+      expect(paid.body.shippingAddress.address).toBe('12 Demo Street');
+      expect(
+        await db.sellerOrderNotification.count({
+          where: { orderId: order.id },
+        }),
+      ).toBe(1);
       expect(paid.body.payment.checkoutUrl).toBeNull();
       const saved = await db.product.findUniqueOrThrow({
         where: { id: item.id },
@@ -283,7 +357,7 @@ describe.sequential(
         .expect(404);
       const sellerOrders = await seller.get('/seller/orders').expect(200);
       expect(
-        sellerOrders.body.some(
+        sellerOrders.body.items.some(
           (value: { id: string }) => value.id === order.id,
         ),
       ).toBe(true);

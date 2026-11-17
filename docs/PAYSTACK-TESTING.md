@@ -162,6 +162,8 @@ The frontend sends `POST /checkout` with the signed quote, contact details, and 
 
 An idempotency key is a label for one checkout intention. Repeating that same request returns the existing order. The browser stores the key in its tab's session storage so a network retry does not create another order accidentally.
 
+The saved order returns its checkout key to the signed-in client. When that order reaches a final state, the client clears only the matching saved key. This lets the same buyer deliberately purchase the same product again later without confusing it with an old paid order, and avoids clearing another checkout's retry protection.
+
 The backend verifies the token, checks prices again, and uses a serializable database transaction to create the order and reserve stock. A changed price requires the customer to refresh the review. Database constraints prevent negative or excessive reservations. A seller cannot edit stock below a pending reservation.
 
 Quotes last 10 minutes. Once an order is created, its stock hold lasts 30 minutes.

@@ -294,6 +294,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     const payment = order.payments[0];
     return {
       id: order.id,
+      checkoutKey: order.idempotencyKey,
       status: order.status,
       currency: order.currency,
       totalMinor: order.totalMinor,

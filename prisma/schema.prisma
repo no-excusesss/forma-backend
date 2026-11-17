@@ -1,0 +1,329 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id             Int             @id @default(autoincrement())
+  name           String
+  email          String          @unique
+  emailVerified  Boolean         @default(false)
+  image          String?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @default(now()) @updatedAt
+  lastActiveAt   DateTime?
+  sessions       Session[]
+  accounts       Account[]
+  role           UserRole        @default(USER)
+  profile        UserProfile?
+  sellerProfile  SellerProfile?
+  productReviews ProductReview[]
+  sellerReviews  SellerReview[]
+  orders         Order[]
+}
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum Gender {
+  MALE
+  FEMALE
+  NON_BINARY
+  OTHER
+  PREFER_NOT_TO_SAY
+}
+
+enum SellerVerificationStatus {
+  UNVERIFIED
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+enum ProductCondition {
+  NEW
+  USED
+  REFURBISHED
+}
+
+enum ProductStatus {
+  DRAFT
+  ACTIVE
+  SOLD_OUT
+  ARCHIVED
+}
+
+model UserProfile {
+  id                Int       @id @default(autoincrement())
+  userId            Int       @unique
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  firstName         String    @db.VarChar(80)
+  lastName          String    @db.VarChar(80)
+  username          String    @unique @db.VarChar(40)
+  phoneNumber       String?   @db.VarChar(30)
+  bio               String?   @db.VarChar(2000)
+  dateOfBirth       DateTime? @db.Date
+  nationality       String?   @db.VarChar(80)
+  country           String?   @db.VarChar(80)
+  state             String?   @db.VarChar(100)
+  city              String?   @db.VarChar(100)
+  gender            Gender?
+  preferredLanguage String?   @db.VarChar(20)
+  address           String?   @db.VarChar(500)
+  pictureKey        String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @default(now()) @updatedAt
+}
+
+model SellerProfile {
+  id                 Int                      @id @default(autoincrement())
+  userId             Int                      @unique
+  user               User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  displayName        String                   @db.VarChar(120)
+  slug               String                   @unique @db.VarChar(80)
+  description        String                   @db.VarChar(5000)
+  logoUrl            String?
+  logoKey            String?
+  bannerUrl          String?
+  bannerKey          String?
+  businessName       String?                  @db.VarChar(160)
+  businessEmail      String?                  @db.VarChar(254)
+  businessPhone      String?                  @db.VarChar(30)
+  country            String                   @db.VarChar(80)
+  state              String                   @db.VarChar(100)
+  city               String                   @db.VarChar(100)
+  businessAddress    String?                  @db.VarChar(500)
+  verificationStatus SellerVerificationStatus @default(UNVERIFIED)
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @default(now()) @updatedAt
+  products           Product[]
+  reviews            SellerReview[]
+  orders             Order[]
+
+  @@index([country, state, city])
+}
+
+model ProductCategory {
+  id        Int       @id @default(autoincrement())
+  name      String    @unique @db.VarChar(100)
+  slug      String    @unique @db.VarChar(80)
+  createdAt DateTime  @default(now())
+  products  Product[]
+}
+
+model Product {
+  id               Int              @id @default(autoincrement())
+  sellerId         Int
+  seller           SellerProfile    @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  title            String           @db.VarChar(200)
+  slug             String           @unique @db.VarChar(100)
+  description      String           @db.VarChar(10000)
+  shortDescription String?          @db.VarChar(500)
+  price            Decimal          @db.Decimal(14, 2)
+  currency         String           @db.VarChar(3)
+  discountPrice    Decimal?         @db.Decimal(14, 2)
+  categoryId       Int
+  category         ProductCategory  @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  brand            String?          @db.VarChar(100)
+  condition        ProductCondition @default(NEW)
+  stockQuantity    Int              @default(0)
+  reservedQuantity Int              @default(0)
+  available        Boolean          @default(true)
+  status           ProductStatus    @default(DRAFT)
+  country          String           @db.VarChar(80)
+  state            String           @db.VarChar(100)
+  city             String           @db.VarChar(100)
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @default(now()) @updatedAt
+  images           ProductImage[]
+  reviews          ProductReview[]
+  orderItems       OrderItem[]
+
+  @@index([status, available, createdAt, id])
+  @@index([sellerId, status])
+  @@index([categoryId, status, price])
+  @@index([country, state, city])
+  @@index([condition, price])
+}
+
+model ProductImage {
+  id         Int      @id @default(autoincrement())
+  productId  Int
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  url        String
+  storageKey String   @unique
+  sortOrder  Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  @@index([productId, sortOrder, id])
+}
+
+model ProductReview {
+  id         Int      @id @default(autoincrement())
+  productId  Int
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  reviewerId Int
+  reviewer   User     @relation(fields: [reviewerId], references: [id], onDelete: Cascade)
+  rating     Int
+  title      String?  @db.VarChar(200)
+  comment    String   @db.VarChar(5000)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @default(now()) @updatedAt
+
+  @@unique([productId, reviewerId])
+  @@index([productId, rating, createdAt])
+  @@index([reviewerId, createdAt])
+}
+
+model SellerReview {
+  id         Int           @id @default(autoincrement())
+  sellerId   Int
+  seller     SellerProfile @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  reviewerId Int
+  reviewer   User          @relation(fields: [reviewerId], references: [id], onDelete: Cascade)
+  rating     Int
+  title      String?       @db.VarChar(200)
+  comment    String        @db.VarChar(5000)
+  createdAt  DateTime      @default(now())
+  updatedAt  DateTime      @default(now()) @updatedAt
+
+  @@unique([sellerId, reviewerId])
+  @@index([sellerId, rating, createdAt])
+  @@index([reviewerId, createdAt])
+}
+
+model Session {
+  id        Int      @id @default(autoincrement())
+  expiresAt DateTime
+  token     String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+  ipAddress String?
+  userAgent String?
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Account {
+  id                    Int       @id @default(autoincrement())
+  accountId             String
+  providerId            String
+  userId                Int
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @default(now()) @updatedAt
+
+  @@unique([providerId, accountId])
+  @@index([userId])
+}
+
+model Verification {
+  id         Int      @id @default(autoincrement())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @default(now()) @updatedAt
+
+  @@index([identifier])
+}
+
+enum OrderStatus {
+  PENDING_PAYMENT
+  PAID
+  EXPIRED
+  CANCELLED
+  PAID_REVIEW
+}
+
+enum PaymentStatus {
+  INITIALIZING
+  PENDING
+  UNKNOWN
+  SUCCESS
+  FAILED
+}
+
+model Order {
+  id               String       @id @default(uuid())
+  userId           Int
+  user             User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  sellerId         Int
+  seller           SellerProfile @relation(fields: [sellerId], references: [id], onDelete: Restrict)
+  idempotencyKey   String
+  requestHash      String
+  customerName     String       @db.VarChar(160)
+  phoneNumber      String       @db.VarChar(30)
+  currency         String       @default("NGN") @db.VarChar(3)
+  totalMinor       Int
+  status           OrderStatus  @default(PENDING_PAYMENT)
+  expiresAt        DateTime
+  paidAt           DateTime?
+  reservationHeld  Boolean      @default(true)
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+  items            OrderItem[]
+  payments         PaymentAttempt[]
+
+  @@unique([userId, idempotencyKey])
+  @@index([status, expiresAt])
+  @@index([userId, createdAt])
+  @@index([sellerId, status])
+}
+
+model OrderItem {
+  id             Int      @id @default(autoincrement())
+  orderId        String
+  order          Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId      Int
+  product        Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+  title          String   @db.VarChar(200)
+  slug           String   @db.VarChar(100)
+  quantity       Int
+  unitPriceMinor Int
+
+  @@unique([orderId, productId])
+}
+
+model PaymentAttempt {
+  id                    String        @id @default(uuid())
+  orderId               String
+  order                 Order         @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  reference             String        @unique
+  status                PaymentStatus @default(INITIALIZING)
+  authorizationUrl      String?
+  providerTransactionId String?       @unique
+  lastCheckedAt         DateTime?
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
+
+  @@index([status, lastCheckedAt])
+}
+
+model PaymentEvent {
+  id          String   @id
+  reference   String
+  processedAt DateTime @default(now())
+}

@@ -1,0 +1,31 @@
+# Free TEST deployment. Create a Render Web Service from this private repository,
+# or use this blueprint. Enter secret values privately in Render's Environment tab.
+services:
+  - type: web
+    name: forma-backend-test
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm run start:render
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_URL
+        sync: false
+      - key: BETTER_AUTH_SECRET
+        sync: false
+      - key: BETTER_AUTH_TRUSTED_ORIGINS
+        value: http://localhost:3101
+      - key: BETTER_AUTH_DASH_ENABLED
+        value: "false"
+      - key: CHECKOUT_FRONTEND_URL
+        value: http://localhost:3101
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: PAYMENT_RECONCILIATION_ENABLED
+        value: "true"
+      - key: UPLOAD_DRIVER
+        value: local

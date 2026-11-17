@@ -354,3 +354,9 @@ model SellerOrderNotification {
 
   @@index([sentAt, nextAttemptAt])
 }
+
+model UploadedImage {
+  key       String   @id
+  data      Bytes
+  createdAt DateTime @default(now())
+}

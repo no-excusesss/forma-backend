@@ -31,7 +31,20 @@ import {
 import type { ItemInput, QuotePayload } from './payment-rules.js';
 
 const orderInclude = {
-  items: { orderBy: { productId: 'asc' as const } },
+  items: {
+    orderBy: { productId: 'asc' as const },
+    include: {
+      product: {
+        select: {
+          images: {
+            orderBy: [{ sortOrder: 'asc' as const }, { id: 'asc' as const }],
+            take: 1,
+            select: { url: true },
+          },
+        },
+      },
+    },
+  },
   seller: {
     select: {
       id: true,
@@ -330,13 +343,22 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         (order.status === 'PAID' ? 'PENDING_SHIPPING' : null),
       seller: order.seller,
       items: order.items.map(
-        ({ productId, title, slug, quantity, unitPriceMinor, imageUrl }) => ({
+        ({
           productId,
           title,
           slug,
           quantity,
           unitPriceMinor,
           imageUrl,
+          product,
+        }) => ({
+          productId,
+          title,
+          slug,
+          quantity,
+          unitPriceMinor,
+          imageUrl: imageUrl ?? product.images[0]?.url ?? null,
+          fallbackImageUrl: product.images[0]?.url ?? null,
         }),
       ),
       createdAt: order.createdAt.toISOString(),

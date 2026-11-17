@@ -1,7 +1,7 @@
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import request from 'supertest';
@@ -133,6 +133,9 @@ describe.sequential(
     afterAll(async () => {
       try {
         if (db) {
+          const keys = directory ? await readdir(directory) : [];
+          if (keys.length)
+            await db.uploadedImage.deleteMany({ where: { key: { in: keys } } });
           await db.user.deleteMany({ where: { email: { in: emails } } });
           await db.productCategory.deleteMany({
             where: { id: { in: categoryIds }, slug: { startsWith: prefix } },
@@ -266,6 +269,17 @@ describe.sequential(
         .expect(201);
       expect(first.body.completion.complete).toBe(true);
       const oldPath = new URL(first.body.profilePicture).pathname;
+      const durableKey = oldPath.split('/').at(-1)!;
+      expect(durableKey).toMatch(/^[0-9a-f-]{36}\.webp$/);
+      expect(
+        (
+          await db.uploadedImage.findUniqueOrThrow({
+            where: { key: durableKey },
+          })
+        ).data.length,
+      ).toBeGreaterThan(0);
+      // Simulate a Render restart losing its temporary filesystem.
+      await unlink(join(directory, durableKey));
       await request(app.getHttpServer())
         .get(oldPath)
         .expect('Content-Type', /image\/webp/)
@@ -808,6 +822,27 @@ describe.sequential(
         (await request(app.getHttpServer()).get(`/sellers/${prefix}`)).body
           .statistics,
       ).toMatchObject({ totalReviews: 1, averageRating: 2, activeProducts: 1 });
+    });
+
+    it('discovery includes populated categories and only active products', async () => {
+      const response = await request(app.getHttpServer())
+        .get('/products/discovery')
+        .expect(200);
+      expect(Array.isArray(response.body)).toBe(true);
+      for (const category of response.body) {
+        expect(category.productCount).toBeGreaterThan(0);
+        expect(category.products.length).toBeGreaterThan(0);
+        expect(category.products.length).toBeLessThanOrEqual(6);
+        for (const product of category.products) {
+          const saved = await db.product.findUniqueOrThrow({
+            where: { id: product.id },
+          });
+          expect(saved.status).toBe('ACTIVE');
+          expect(saved.available).toBe(true);
+          expect(saved.stockQuantity).toBeGreaterThan(0);
+          expect(saved.categoryId).toBe(category.id);
+        }
+      }
     });
 
     it('archives without deleting history and hides the product from public routes', async () => {

@@ -53,6 +53,11 @@ export class ProductsController {
     return this.products.list(query);
   }
 
+  @Get('discovery')
+  discovery() {
+    return this.products.discovery();
+  }
+
   @Get('me/listings')
   @UseGuards(SessionAuthGuard)
   mine(

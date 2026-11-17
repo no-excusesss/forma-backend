@@ -5,7 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client.js';
 import type { ProductStatus } from '../generated/prisma/enums.js';
 import { PrismaService } from '../prisma/prisma.service.js';
@@ -51,6 +51,44 @@ export class ProductsService {
       orderBy: { name: 'asc' },
       select: { id: true, name: true, slug: true },
     });
+  }
+  async discovery() {
+    const categories = await this.prisma.productCategory.findMany({
+      where: { products: { some: activeProductWhere } },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        _count: { select: { products: { where: activeProductWhere } } },
+        products: {
+          where: activeProductWhere,
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 6,
+          select: {
+            id: true,
+            title: true,
+            slug: true,
+            price: true,
+            discountPrice: true,
+            currency: true,
+            images: {
+              orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+              take: 1,
+              select: { url: true },
+            },
+            seller: { select: { displayName: true, slug: true } },
+          },
+        },
+      },
+    });
+    for (let i = categories.length - 1; i > 0; i--) {
+      const j = randomInt(i + 1);
+      [categories[i], categories[j]] = [categories[j], categories[i]];
+    }
+    return categories.map(({ _count, ...category }) => ({
+      ...category,
+      productCount: _count.products,
+    }));
   }
   async createCategory(userId: number, dto: CreateCategoryDto) {
     const account = await this.prisma.user.findUnique({
@@ -195,7 +233,9 @@ export class ProductsService {
         validatePrice(price, discountPrice);
         const stockQuantity = dto.stockQuantity ?? current.stockQuantity;
         if (stockQuantity < current.reservedQuantity)
-          throw new BadRequestException('Stock cannot be lower than the quantity held by pending checkouts.');
+          throw new BadRequestException(
+            'Stock cannot be lower than the quantity held by pending checkouts.',
+          );
         let status: ProductStatus = dto.status ?? current.status;
         if (status === 'ACTIVE' && stockQuantity === 0) status = 'SOLD_OUT';
         if (

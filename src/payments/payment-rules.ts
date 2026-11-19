@@ -4,6 +4,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 export const MAX_TOTAL_MINOR = 2_000_000_000;
 export type ItemInput = { productId: number; quantity: number };
 export type QuotedItem = ItemInput & {
+  sellerId?: number;
   title: string;
   slug: string;
   unitPriceMinor: number;
@@ -11,7 +12,7 @@ export type QuotedItem = ItemInput & {
 };
 export type QuotePayload = {
   userId: number;
-  sellerId: number;
+  sellerId: number | null;
   currency: 'NGN';
   items: QuotedItem[];
   totalMinor: number;

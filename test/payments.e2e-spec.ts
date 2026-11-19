@@ -17,6 +17,7 @@ describe.sequential(
     let seller: ReturnType<typeof request.agent>;
     let other: ReturnType<typeof request.agent>;
     let sellerId: number;
+    let secondSellerId: number;
     let categoryId: number;
     const users: number[] = [];
     const products: number[] = [];
@@ -161,6 +162,19 @@ describe.sequential(
         },
       });
       sellerId = store.id;
+      secondSellerId = (
+        await db.sellerProfile.create({
+          data: {
+            userId: users[2],
+            displayName: 'Second Payment Test Store',
+            slug: `${prefix}-second`,
+            description: 'Temporary second store.',
+            country: 'Nigeria',
+            state: 'Lagos',
+            city: 'Ikeja',
+          },
+        })
+      ).id;
       categoryId = (
         await db.productCategory.create({
           data: { name: prefix, slug: prefix },
@@ -189,6 +203,12 @@ describe.sequential(
             where: { orderId: { in: ids } },
           });
           await db.orderItem.deleteMany({ where: { orderId: { in: ids } } });
+          await db.sellerOrderNotification.deleteMany({
+            where: { orderId: { in: ids } },
+          });
+          await db.order.deleteMany({
+            where: { id: { in: ids }, parentOrderId: { not: null } },
+          });
           await db.order.deleteMany({ where: { id: { in: ids } } });
           await db.product.deleteMany({ where: { id: { in: products } } });
           await db.user.deleteMany({ where: { id: { in: users } } });
@@ -252,6 +272,259 @@ describe.sequential(
       await post(other, '/orders/' + order.id + '/resume')
         .send({})
         .expect(404);
+    });
+
+    it('charges once for mixed stores and isolates seller orders and notification contents', async () => {
+      const first = await product({
+        stockQuantity: 4,
+        title: `${prefix} First seller lamp`,
+      });
+      const second = await product({
+        sellerId: secondSellerId,
+        price: '150.00',
+        stockQuantity: 4,
+        title: `${prefix} Second seller lamp`,
+      });
+      const before = provider.initialize.mock.calls.length;
+      const review = (
+        await post(buyer, '/checkout/quote')
+          .send({
+            items: [
+              { productId: first.id, quantity: 2 },
+              { productId: second.id, quantity: 1 },
+            ],
+          })
+          .expect(200)
+      ).body;
+      expect(review.seller).toBeNull();
+      expect(review.stores).toHaveLength(2);
+      expect(review.totalMinor).toBe(34998);
+      const input = {
+        ...details,
+        idempotencyKey: randomUUID(),
+        quoteToken: review.quoteToken,
+      };
+      const [a, b] = await Promise.all([
+        post(buyer, '/checkout').send(input).expect(201),
+        post(buyer, '/checkout').send(input).expect(201),
+      ]);
+      expect(a.body.id).toBe(b.body.id);
+      expect(provider.initialize.mock.calls.length).toBe(before + 1);
+      const combined = (await buyer.get(`/orders/${a.body.id}`).expect(200))
+        .body;
+      expect(combined.orders).toHaveLength(2);
+      expect(
+        combined.orders.reduce(
+          (sum: number, row: { totalMinor: number }) => sum + row.totalMinor,
+          0,
+        ),
+      ).toBe(34998);
+      expect(
+        (await db.product.findUniqueOrThrow({ where: { id: first.id } }))
+          .reservedQuantity,
+      ).toBe(2);
+      const child = combined.orders[0];
+      const resumed = (
+        await post(buyer, `/orders/${child.id}/resume`).send({}).expect(200)
+      ).body;
+      expect(resumed.id).toBe(combined.id);
+      expect(resumed.totalMinor).toBe(34998);
+      await post(other, `/orders/${combined.id}/resume`).send({}).expect(404);
+      const correctPayment = results.get(combined.payment.reference)!;
+      results.set(combined.payment.reference, {
+        ...correctPayment,
+        amount: combined.orders[0].totalMinor,
+      });
+      await post(buyer, `/payments/${combined.payment.reference}/verify`)
+        .send({})
+        .expect(409);
+      expect(
+        (await buyer.get(`/orders/${combined.id}`).expect(200)).body.status,
+      ).toBe('PENDING_PAYMENT');
+      results.set(combined.payment.reference, correctPayment);
+      await Promise.all([
+        webhook(combined.payment.reference).expect(200),
+        webhook(combined.payment.reference).expect(200),
+      ]);
+      const paid = (
+        await post(buyer, `/payments/${combined.payment.reference}/verify`)
+          .send({})
+          .expect(200)
+      ).body;
+      expect(paid.status).toBe('PAID');
+      expect(
+        paid.orders.every((row: { status: string }) => row.status === 'PAID'),
+      ).toBe(true);
+      for (const [id, stock] of [
+        [first.id, 2],
+        [second.id, 3],
+      ]) {
+        const saved = await db.product.findUniqueOrThrow({ where: { id } });
+        expect(saved.stockQuantity).toBe(stock);
+        expect(saved.reservedQuantity).toBe(0);
+      }
+      const ids = [
+        combined.id,
+        ...combined.orders.map((row: { id: string }) => row.id),
+      ];
+      const notifications = await db.sellerOrderNotification.findMany({
+        where: { orderId: { in: ids } },
+      });
+      expect(notifications).toHaveLength(2);
+      expect(notifications.some((row) => row.orderId === combined.id)).toBe(
+        false,
+      );
+      const history = (await buyer.get('/orders?limit=100').expect(200)).body
+        .items;
+      expect(
+        history.some((row: { id: string }) => row.id === combined.id),
+      ).toBe(false);
+      expect(
+        history.filter((row: { id: string }) => ids.includes(row.id)),
+      ).toHaveLength(2);
+      for (const [agent, ownId, otherItem] of [
+        [seller, sellerId, second],
+        [other, secondSellerId, first],
+      ] as const) {
+        const rows = (await agent.get('/seller/orders?limit=100').expect(200))
+          .body.items;
+        const own = rows.find((row: { id: string }) => ids.includes(row.id));
+        expect(own.seller.id).toBe(ownId);
+        expect(own.checkoutId).toBeNull();
+        expect(own.checkoutTotalMinor).toBe(own.totalMinor);
+        expect(own.orders).toHaveLength(0);
+        expect(
+          own.items.some(
+            (item: { productId: number }) => item.productId === otherItem.id,
+          ),
+        ).toBe(false);
+        expect(
+          JSON.stringify(
+            notifications.find((row) => row.orderId === own.id)!.payload,
+          ),
+        ).not.toContain(otherItem.title);
+      }
+    });
+
+    it('does not partially reserve an invalid mixed bag and releases all stores on a failed charge', async () => {
+      const first = await product({ stockQuantity: 2 });
+      const second = await product({
+        sellerId: secondSellerId,
+        stockQuantity: 2,
+      });
+      const review = (
+        await post(buyer, '/checkout/quote')
+          .send({
+            items: [
+              { productId: first.id, quantity: 1 },
+              { productId: second.id, quantity: 1 },
+            ],
+          })
+          .expect(200)
+      ).body;
+      const input = {
+        ...details,
+        idempotencyKey: randomUUID(),
+        quoteToken: review.quoteToken,
+      };
+      await db.product.update({
+        where: { id: second.id },
+        data: { stockQuantity: 0, status: 'SOLD_OUT' },
+      });
+      await post(buyer, '/checkout').send(input).expect(409);
+      expect(
+        (await db.product.findUniqueOrThrow({ where: { id: first.id } }))
+          .reservedQuantity,
+      ).toBe(0);
+      await db.product.update({
+        where: { id: second.id },
+        data: { stockQuantity: 2, status: 'ACTIVE' },
+      });
+      const started = (await post(buyer, '/checkout').send(input).expect(201))
+        .body;
+      results.set(started.payment.reference, {
+        ...results.get(started.payment.reference)!,
+        status: 'failed',
+      });
+      const cancelled = (
+        await post(buyer, `/payments/${started.payment.reference}/verify`)
+          .send({})
+          .expect(200)
+      ).body;
+      expect(cancelled.status).toBe('CANCELLED');
+      expect(
+        cancelled.orders.every(
+          (row: { status: string }) => row.status === 'CANCELLED',
+        ),
+      ).toBe(true);
+      for (const id of [first.id, second.id])
+        expect(
+          (await db.product.findUniqueOrThrow({ where: { id } }))
+            .reservedQuantity,
+        ).toBe(0);
+    });
+
+    it('expires all store orders together and marks a late paid mixed bag for review without partial allocation', async () => {
+      const first = await product({ stockQuantity: 2 });
+      const second = await product({
+        sellerId: secondSellerId,
+        stockQuantity: 2,
+      });
+      const review = (
+        await post(buyer, '/checkout/quote')
+          .send({
+            items: [
+              { productId: first.id, quantity: 1 },
+              { productId: second.id, quantity: 1 },
+            ],
+          })
+          .expect(200)
+      ).body;
+      const started = (
+        await post(buyer, '/checkout')
+          .send({
+            ...details,
+            idempotencyKey: randomUUID(),
+            quoteToken: review.quoteToken,
+          })
+          .expect(201)
+      ).body;
+      await db.order.update({
+        where: { id: started.id },
+        data: { expiresAt: new Date(Date.now() - 60000) },
+      });
+      const expired = (await buyer.get(`/orders/${started.id}`).expect(200))
+        .body;
+      expect(expired.status).toBe('EXPIRED');
+      expect(
+        expired.orders.every(
+          (row: { status: string }) => row.status === 'EXPIRED',
+        ),
+      ).toBe(true);
+      for (const id of [first.id, second.id])
+        expect(
+          (await db.product.findUniqueOrThrow({ where: { id } }))
+            .reservedQuantity,
+        ).toBe(0);
+      await db.product.update({
+        where: { id: second.id },
+        data: { stockQuantity: 0, status: 'SOLD_OUT' },
+      });
+      const reviewed = (
+        await post(buyer, `/payments/${started.payment.reference}/verify`)
+          .send({})
+          .expect(200)
+      ).body;
+      expect(reviewed.status).toBe('PAID_REVIEW');
+      expect(
+        reviewed.orders.every(
+          (row: { status: string }) => row.status === 'PAID_REVIEW',
+        ),
+      ).toBe(true);
+      expect(
+        (await db.product.findUniqueOrThrow({ where: { id: first.id } }))
+          .stockQuantity,
+      ).toBe(2);
     });
 
     it('requires login, trusted origins, valid quantities, and server-owned totals', async () => {

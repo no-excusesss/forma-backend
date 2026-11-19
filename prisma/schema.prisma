@@ -277,8 +277,11 @@ model Order {
   id               String       @id @default(uuid())
   userId           Int
   user             User         @relation(fields: [userId], references: [id], onDelete: Restrict)
-  sellerId         Int
-  seller           SellerProfile @relation(fields: [sellerId], references: [id], onDelete: Restrict)
+  sellerId         Int?
+  seller           SellerProfile? @relation(fields: [sellerId], references: [id], onDelete: Restrict)
+  parentOrderId    String?
+  parentOrder      Order? @relation("CheckoutSellerOrders", fields: [parentOrderId], references: [id], onDelete: Restrict)
+  orders           Order[] @relation("CheckoutSellerOrders")
   idempotencyKey   String
   requestHash      String
   customerName     String       @db.VarChar(160)
@@ -301,6 +304,7 @@ model Order {
   @@index([status, expiresAt])
   @@index([userId, createdAt])
   @@index([sellerId, status])
+  @@index([parentOrderId])
 }
 
 model OrderItem {

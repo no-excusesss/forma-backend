@@ -30,7 +30,7 @@ import {
 } from './payment-rules.js';
 import type { ItemInput, QuotePayload } from './payment-rules.js';
 
-const orderInclude = {
+const baseOrderInclude = {
   items: {
     orderBy: { productId: 'asc' as const },
     include: {
@@ -55,7 +55,20 @@ const orderInclude = {
     },
   },
   payments: { orderBy: { createdAt: 'desc' as const } },
+  parentOrder: {
+    select: {
+      id: true,
+      idempotencyKey: true,
+      totalMinor: true,
+      payments: { orderBy: { createdAt: 'desc' as const } },
+    },
+  },
 } satisfies Prisma.OrderInclude;
+const orderInclude = {
+  ...baseOrderInclude,
+  orders: { orderBy: { sellerId: 'asc' as const }, include: baseOrderInclude },
+} satisfies Prisma.OrderInclude;
+type OrderPart = Prisma.OrderGetPayload<{ include: typeof baseOrderInclude }>;
 type SavedOrder = Prisma.OrderGetPayload<{ include: typeof orderInclude }>;
 
 @Injectable()
@@ -93,6 +106,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         process.env.ORDER_NOTIFICATION_TEST_EMAIL?.trim(),
       ),
       mode: 'test',
+      multiStoreCheckout: true,
       currency: 'NGN',
       fulfilment: 'DELIVERY',
       shippingMinor: 0,
@@ -121,7 +135,8 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         images: { orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }], take: 1 },
       },
     });
-    const sellerId = products[0]?.sellerId;
+    const sellerIds = [...new Set(products.map((product) => product.sellerId))];
+    const sellerId = sellerIds.length === 1 ? sellerIds[0] : null;
     const items = sorted.map((item) => {
       const product = products.find((value) => value.id === item.productId);
       if (
@@ -137,16 +152,13 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         throw new BadRequestException(
           'Test checkout currently supports NGN products only.',
         );
-      if (product.sellerId !== sellerId)
-        throw new BadRequestException(
-          'Please check out with one store at a time.',
-        );
       if (product.seller.userId === userId)
         throw new BadRequestException(
           'Use a separate buyer account to purchase from your store.',
         );
       return {
         ...item,
+        sellerId: product.sellerId,
         title: product.title,
         slug: product.slug,
         unitPriceMinor: toMinor(product.discountPrice ?? product.price),
@@ -158,7 +170,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       0,
     );
     if (
-      !sellerId ||
+      !sellerIds.length ||
       !Number.isSafeInteger(totalMinor) ||
       totalMinor <= 0 ||
       totalMinor > MAX_TOTAL_MINOR
@@ -181,8 +193,11 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     const result = await transaction(this.db, (tx) =>
       this.buildQuote(tx, userId, items),
     );
-    const seller = await this.db.sellerProfile.findUniqueOrThrow({
-      where: { id: result.sellerId },
+    const sellers = await this.db.sellerProfile.findMany({
+      where: {
+        id: { in: [...new Set(result.items.map((item) => item.sellerId!))] },
+      },
+      orderBy: { id: 'asc' },
       select: {
         id: true,
         displayName: true,
@@ -191,9 +206,22 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         state: true,
       },
     });
+    const stores = sellers.map((seller) => {
+      const items = result.items.filter((item) => item.sellerId === seller.id);
+      return {
+        seller,
+        items,
+        totalMinor: items.reduce(
+          (total, item) => total + item.quantity * item.unitPriceMinor,
+          0,
+        ),
+      };
+    });
+    const seller = result.sellerId ? sellers[0] : null;
     return {
       ...result,
       seller,
+      stores,
       quoteToken: signQuote(result, this.quoteSecret()),
       mode: 'test',
       fulfilment: 'DELIVERY',
@@ -265,11 +293,51 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
             currency: 'NGN',
             totalMinor: current.totalMinor,
             expiresAt: new Date(Date.now() + 30 * 60_000),
-            items: { create: current.items },
+            items: {
+              create: current.items.map(
+                ({ sellerId: _sellerId, ...item }) => item,
+              ),
+            },
             payments: { create: { reference: `forma-${randomUUID()}` } },
           },
           include: orderInclude,
         });
+        if (current.sellerId === null) {
+          for (const sellerId of [
+            ...new Set(current.items.map((item) => item.sellerId!)),
+          ].sort((a, b) => a - b)) {
+            const items = current.items.filter(
+              (item) => item.sellerId === sellerId,
+            );
+            await tx.order.create({
+              data: {
+                userId,
+                sellerId,
+                parentOrderId: order.id,
+                idempotencyKey: `${dto.idempotencyKey}:${sellerId}`,
+                requestHash,
+                customerName: dto.customerName,
+                phoneNumber: dto.phoneNumber,
+                shippingAddress: order.shippingAddress as Prisma.InputJsonValue,
+                currency: 'NGN',
+                totalMinor: items.reduce(
+                  (total, item) => total + item.quantity * item.unitPriceMinor,
+                  0,
+                ),
+                expiresAt: order.expiresAt,
+                reservationHeld: false,
+                items: {
+                  create: items.map(({ sellerId: _sellerId, ...item }) => item),
+                },
+              },
+            });
+          }
+          const combined = await tx.order.findUniqueOrThrow({
+            where: { id: order.id },
+            include: orderInclude,
+          });
+          return { order: combined, isNew: true };
+        }
         return { order, isNew: true };
       });
     } catch (error) {
@@ -327,11 +395,14 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     return this.present(order);
   }
 
-  private present(order: SavedOrder) {
-    const payment = order.payments[0];
+  private presentPart(order: OrderPart) {
+    const payment = order.parentOrder?.payments[0] ?? order.payments[0];
+
     return {
       id: order.id,
-      checkoutKey: order.idempotencyKey,
+      checkoutKey: order.parentOrder?.idempotencyKey ?? order.idempotencyKey,
+      checkoutId: order.parentOrderId,
+      checkoutTotalMinor: order.parentOrder?.totalMinor ?? order.totalMinor,
       status: order.status,
       currency: order.currency,
       totalMinor: order.totalMinor,
@@ -380,9 +451,26 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  private present(order: SavedOrder, asSeller = false) {
+    return {
+      ...this.presentPart(order),
+      ...(asSeller
+        ? {
+            checkoutId: null,
+            checkoutTotalMinor: order.totalMinor,
+            checkoutKey: undefined,
+          }
+        : {}),
+      orders: order.orders.map((child) => this.presentPart(child)),
+    };
+  }
+
   async resume(userId: number, id: string) {
     await this.checkoutProfile(this.db, userId);
-    const order = await this.get(userId, id);
+    const selected = await this.get(userId, id);
+    const order = selected.checkoutId
+      ? await this.get(userId, selected.checkoutId)
+      : selected;
     if (order.status !== 'PENDING_PAYMENT' || !order.payment?.checkoutUrl)
       throw new ConflictException(
         'This order cannot resume payment. Check its current status.',
@@ -413,7 +501,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     }
     const base: Prisma.OrderWhereInput = asSeller
       ? { sellerId, status: { in: ['PAID', 'PAID_REVIEW'] } }
-      : { userId };
+      : { userId, sellerId: { not: null } };
     const status: Prisma.OrderWhereInput =
       query.status === 'ACTION_REQUIRED'
         ? { status: { in: ['EXPIRED', 'CANCELLED', 'PAID_REVIEW'] } }
@@ -447,7 +535,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         tx.order.count({ where }),
       ]);
       return pageResult(
-        orders.map((order) => this.present(order)),
+        orders.map((order) => this.present(order, asSeller)),
         total,
         query,
       );
@@ -645,7 +733,22 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
             paidAt: new Date(),
           },
         });
-        await this.sellerEmail.queue(tx, order.id);
+        const children = await tx.order.findMany({
+          where: { parentOrderId: order.id },
+          select: { id: true },
+        });
+        await tx.order.updateMany({
+          where: { parentOrderId: order.id },
+          data: {
+            status: fulfil ? 'PAID' : 'PAID_REVIEW',
+            fulfilmentStatus: fulfil ? 'PENDING_SHIPPING' : null,
+            reservationHeld: false,
+            paidAt: new Date(),
+          },
+        });
+        for (const child of children)
+          await this.sellerEmail.queue(tx, child.id);
+        if (!children.length) await this.sellerEmail.queue(tx, order.id);
       }
       if (eventId)
         await tx.paymentEvent.create({ data: { id: eventId, reference } });
@@ -669,6 +772,10 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         });
     await tx.order.update({
       where: { id: order.id },
+      data: { status, reservationHeld: false },
+    });
+    await tx.order.updateMany({
+      where: { parentOrderId: order.id, status: 'PENDING_PAYMENT' },
       data: { status, reservationHeld: false },
     });
   }

@@ -40,6 +40,7 @@ export class SellerOrderEmailService implements OnModuleInit, OnModuleDestroy {
         seller: { include: { user: { select: { email: true } } } },
       },
     });
+    if (!order.seller) return; // A combined checkout notifies its seller orders instead.
     const review = order.status === 'PAID_REVIEW';
     const total = new Intl.NumberFormat('en-NG', {
       style: 'currency',

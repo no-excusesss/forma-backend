@@ -1,0 +1,67 @@
+name: Render keep-alive
+
+on:
+  schedule:
+    # Every 10 minutes, offset from the busy start of the hour (UTC).
+    - cron: '3,13,23,33,43,53 * * * *'
+  workflow_dispatch:
+
+# This workflow only makes a public health request; no repository access needed.
+permissions: {}
+
+concurrency:
+  group: render-keep-alive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    name: Check Render health
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RENDER_HEALTH_URL: ${{ vars.RENDER_HEALTH_URL }}
+    steps:
+      - name: Ping the backend
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$RENDER_HEALTH_URL" =~ ^https://[^/[:space:]]+/health$ ]]; then
+            echo "::error::Set the repository Actions variable RENDER_HEALTH_URL to https://YOUR-SERVICE.onrender.com/health (no trailing slash)."
+            exit 1
+          fi
+
+          body_file=$(mktemp)
+          trap 'rm -f "$body_file"' EXIT
+
+          # Allow a sleeping service time to start. Retry network errors,
+          # non-200 responses, and temporary Render loading pages.
+          for attempt in 1 2 3; do
+            echo "Health check attempt $attempt/3"
+            if status=$(curl --silent --show-error \
+              --proto '=https' \
+              --connect-timeout 10 \
+              --max-time 75 \
+              --header 'Accept: application/json' \
+              --header 'Cache-Control: no-cache' \
+              --output "$body_file" \
+              --write-out '%{http_code}' \
+              "$RENDER_HEALTH_URL"); then
+              if [[ "$status" == "200" ]] && jq -e '.status == "ok"' "$body_file" > /dev/null 2>&1; then
+                echo "Backend is awake and healthy (HTTP 200)."
+                echo "Backend health check passed (HTTP 200, status: ok)." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              echo "Health check returned HTTP $status or an unexpected response."
+            else
+              echo "Request failed or timed out."
+            fi
+
+            if [[ "$attempt" -lt 3 ]]; then
+              sleep 10
+            fi
+          done
+
+          echo "Health check failed after 3 attempts. Check the URL and Render logs." >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Backend did not return HTTP 200 with status: ok after 3 attempts."
+          exit 1

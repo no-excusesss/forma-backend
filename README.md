@@ -141,6 +141,42 @@ $ npm run test:cov
 
 ## Deployment
 
+### Render keep-alive with GitHub Actions
+
+[The keep-alive workflow](.github/workflows/render-keep-alive.yml) requests the
+existing public `GET /health` endpoint every 10 minutes. It checks for HTTP 200
+and JSON `status: "ok"`, retries up to three times for cold starts or temporary
+failures, and marks the run as failed if the backend does not recover. This
+endpoint does not query the database or require authentication.
+
+To enable it:
+
+1. Commit and push the workflow to this repository's **default branch**.
+2. In GitHub, open **Settings → Secrets and variables → Actions → Variables →
+   New repository variable**. Set `RENDER_HEALTH_URL` to your actual public URL,
+   for example `https://YOUR-SERVICE.onrender.com/health`, without a trailing
+   slash. Use the backend URL, not the Render dashboard or frontend URL.
+3. Open **Actions → Render keep-alive → Run workflow** to verify the setup.
+   A successful run shows `Backend is awake and healthy (HTTP 200)`.
+
+No Render API key, GitHub token, dependency installation, or backend redeploy is
+needed. The workflow runs on GitHub even when your computer is off. To stop it,
+disable **Render keep-alive** from its Actions menu.
+
+This is a best-effort keep-alive:
+
+- [Render free services](https://render.com/docs/free) sleep after 15 minutes
+  without inbound traffic. Keeping a service running consumes the workspace's
+  shared allowance of 750 free instance hours per month.
+- [GitHub schedules](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+  can be delayed or dropped. In public repositories, schedules are disabled
+  after 60 days without repository activity. Check Actions if pings stop.
+- This schedule creates 144 runs per day (4,320 in a 30-day month). Private
+  repositories consume GitHub Actions runner minutes; check your account's
+  included allowance and spending settings before enabling it.
+- For an always-on service without idle spin-down, use a paid Render service
+  instance. Pings do not guarantee uptime or prevent restarts.
+
 When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
 
 If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
